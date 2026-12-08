@@ -1,12 +1,13 @@
 using System;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 public class PcControls : MonoBehaviour
 {
 	public static event Action<int> OnWeaponSlotChanged;
 
 	public static bool Enabled { get; private set; }
+
+	public static string SceneName { get; private set; } = string.Empty;
 
 	public static bool IsGameScene { get; private set; }
 
@@ -19,6 +20,10 @@ public class PcControls : MonoBehaviour
 	private static bool debug;
 
 	private const float ScrollCooldown = 0.2f;
+
+	private const float ScenePollInterval = 0.5f;
+
+	private float scenePollTime;
 
 	private float mouseScale = 1f;
 
@@ -76,13 +81,7 @@ public class PcControls : MonoBehaviour
 	private void Start()
 	{
 		mouseScale = PlayerPrefs.GetFloat("PcMouseScale", 1f);
-		SceneManager.sceneLoaded += OnSceneLoaded;
 		RefreshScene();
-	}
-
-	private void OnDestroy()
-	{
-		SceneManager.sceneLoaded -= OnSceneLoaded;
 	}
 
 	private void OnApplicationFocus(bool focus)
@@ -101,14 +100,28 @@ public class PcControls : MonoBehaviour
 		}
 	}
 
-	private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+	private void PollScene()
 	{
-		ReleaseButtons();
+		if (Time.unscaledTime < scenePollTime)
+		{
+			return;
+		}
+		scenePollTime = Time.unscaledTime + ScenePollInterval;
+		string current = Application.loadedLevelName;
+		if (current == sceneName)
+		{
+			return;
+		}
+		if (Enabled)
+		{
+			ReleaseButtons();
+		}
 		RefreshScene();
 	}
 
 	private void Update()
 	{
+		PollScene();
 		if (!Enabled)
 		{
 			return;
@@ -313,7 +326,8 @@ public class PcControls : MonoBehaviour
 
 	private void RefreshScene()
 	{
-		sceneName = SceneManager.GetActiveScene().name;
+		sceneName = Application.loadedLevelName;
+		SceneName = sceneName;
 		IsGameScene = !IsMenuScene(sceneName);
 		IsHudActive = false;
 		IsChatFocused = false;

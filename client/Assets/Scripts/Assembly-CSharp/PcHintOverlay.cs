@@ -1,5 +1,4 @@
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 public class PcHintOverlay : MonoBehaviour
 {
@@ -75,7 +74,11 @@ public class PcHintOverlay : MonoBehaviour
 		string scene = PcCursor.SceneName;
 		if (string.IsNullOrEmpty(scene))
 		{
-			scene = SceneManager.GetActiveScene().name;
+			scene = PcControls.SceneName;
+		}
+		if (string.IsNullOrEmpty(scene))
+		{
+			return;
 		}
 		if (scene == "AwakeScene" || scene == "Logo")
 		{

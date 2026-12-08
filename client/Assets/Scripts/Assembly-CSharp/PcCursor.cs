@@ -1,5 +1,4 @@
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 public class PcCursor : MonoBehaviour
 {
@@ -61,18 +60,16 @@ public class PcCursor : MonoBehaviour
 	private void Awake()
 	{
 		debug = PlayerPrefs.GetInt("PcDebug", 0) == 1;
-		SceneName = SceneManager.GetActiveScene().name;
+		SceneName = Application.loadedLevelName;
 	}
 
 	private void Start()
 	{
-		SceneManager.sceneLoaded += OnSceneLoaded;
 		RefreshScene();
 	}
 
 	private void OnDestroy()
 	{
-		SceneManager.sceneLoaded -= OnSceneLoaded;
 		ForceFree();
 	}
 
@@ -99,16 +96,15 @@ public class PcCursor : MonoBehaviour
 		}
 	}
 
-	private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
-	{
-		RefreshScene();
-	}
-
 	private void Update()
 	{
 		if (!PcControls.Enabled)
 		{
 			return;
+		}
+		if (!string.IsNullOrEmpty(PcControls.SceneName) && PcControls.SceneName != SceneName)
+		{
+			RefreshScene();
 		}
 		if (display == null && PcControls.IsGameScene && Time.unscaledTime >= hudRetryTime)
 		{
@@ -201,7 +197,7 @@ public class PcCursor : MonoBehaviour
 
 	private void RefreshScene()
 	{
-		SceneName = SceneManager.GetActiveScene().name;
+		SceneName = Application.loadedLevelName;
 		manualFree = false;
 		uiRoot = null;
 		display = null;
