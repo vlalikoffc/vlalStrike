@@ -34,6 +34,10 @@ public class InputTouchLook : MonoBehaviour
 
 	private void Update()
 	{
+		if (PcControls.Enabled)
+		{
+			return;
+		}
 		for (int i = 0; i < Input.touchCount; i++)
 		{
 			Touch touch = Input.GetTouch(i);

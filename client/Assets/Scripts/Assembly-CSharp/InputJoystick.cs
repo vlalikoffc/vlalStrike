@@ -42,6 +42,10 @@ public class InputJoystick : MonoBehaviour
 
 	private void Update()
 	{
+		if (PcControls.Enabled)
+		{
+			return;
+		}
 		if (!activeJoystick)
 		{
 			return;

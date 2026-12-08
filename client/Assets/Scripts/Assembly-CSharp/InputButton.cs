@@ -41,6 +41,10 @@ public class InputButton : MonoBehaviour
 
 	private void OnPress(bool pressed)
 	{
+		if (PcControls.Enabled)
+		{
+			return;
+		}
 		mPressed = pressed;
 		if (pressed)
 		{
