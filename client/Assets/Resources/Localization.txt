@@ -216,14 +216,20 @@ Button Alpha,Buttons Transparency,Прозрачность кнопок,Les Bout
 Training,Training,Обучение,De formation,Formación,Formação,교육,研修,Szkolenia
 Shooting Range,Shooting Range,Стрельбище,Plage De Prise De Vue,Campo De Tiro,Campo De Tiro,촬영 범위,撮影範囲,Strzelnicy
 Use the joystick to move,Use the joystick to move,Используйте джойстик для перемещения,Utilisez le joystick pour déplacer,Utilice el joystick para mover,Use o joystick para mover-se,조이스틱을 사용하여 이동,軒のジョイスティックへ移動,"Użyj joysticka, aby przenieść"
+Use WASD to move,Use WASD to move,Используйте WASD для перемещения
 Use the right part of the screen to look around,Use the right part of the screen to look around,"Используйте правую часть экрана, чтобы осмотреться",écran pour regarder autour,El uso de la parte derecha de la pantalla para mirar a su alrededor,Utilize a parte direita da tela para olhar ao redor,사용 화면의 오른쪽 부분의 주위에 보,権利の一部を画面の見,"Użyj prawą część ekranu, aby się rozejrzeć"
+Use the mouse to look around,Use the mouse to look around,"Используйте мышь, чтобы осмотреться"
 Use the jump to pass the obstacles,Use the jump to pass the obstacles,"Используйте прыжок, чтобы пройти препятствия",Utilisez le saut de passer les obstacles,Utilizar el salto para pasar los obstáculos,Utilize o salto para passar os obstáculos,를 사용하여 이동 전달 장애물,をご利用にジャンプの障害,"Użyj skoku, aby przejść przeszkód"
+Press Space to jump,Press Space to jump,"Нажмите пробел, чтобы прыгнуть"
 Climb the ladder,Climb the ladder,Поднимитесь по лестнице,échelle,Subir la escalera,Subir a escada,리,ハシゴののぼりおり,Wspinać się po schodach
 Go to the weapon to pick up,Go to the weapon to pick up,"Чтобы забрать оружие, подойдите к нему",arme à ramasser,Ir a las armas para recoger,Ir para a arma para pegar,로 이동하기하는 선택,を武器に持ち直,"Odwiedź broń, aby odebrać"
 Press the button to fire,Press the button to fire,Нажмите кнопку для стрельбы,Appuyez sur le bouton pour tirer,Pulse el botón para disparar,Pressione o botão para disparar,버튼을 눌러 불,ボタンを押すと火災,"Naciśnij przycisk, aby ogień"
+Press the left mouse button to fire,Press the left mouse button to fire,Нажмите ЛКМ для стрельбы
 Shoot at targets,Shoot at targets,Стреляйте по мишеням,Tirer sur les cibles,Disparar a los objetivos,Atirar em alvos,에서 촬영상,撮影時の目標,Strzelać do celów
 Press the button to reload,Press the button to reload,Нажмите кнопку для перезарядки,Appuyez sur le bouton pour recharger,Pulse el botón para volver a cargar,Pressione o botão para recarregar,버튼을 누르면 다시 로드,ボタンを押すと再読み込み,"Naciśnij przycisk, aby ponownie uruchomić"
+Press R to reload,Press R to reload,Нажмите R для перезарядки
 Switch weapons,Switch weapons,Смените оружие,armes,Cambiar de arma,Trocar de armas,무기를 전환,スイッチ兵器,Przełączyć broni
+"Press 1, 2 or 3 to switch weapons","Press 1, 2 or 3 to switch weapons","Нажмите 1, 2 или 3, чтобы сменить оружие"
 Training completed,Training completed,Обучение завершено,La formation terminée,Entrenamiento completado,Formação concluída,교육이 완료,研修修了程,Szkolenie zakończone
 Videos,Videos,Видеоролики,Vidéos,Videos,Vídeos,동영상,ビデオ,Wideo
 Region,Region,Регион,Région,Región,Região,지역,地域,Dziedzinie

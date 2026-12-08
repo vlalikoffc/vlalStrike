@@ -64,7 +64,8 @@ public class DebugOverlay : MonoBehaviour
 
 	private void Update()
 	{
-		if (Input.GetKeyDown(KeyCode.Escape))
+		bool toggle = PcControls.Enabled ? Input.GetKeyDown(KeyCode.F3) : Input.GetKeyDown(KeyCode.Escape);
+		if (toggle)
 		{
 			visible = !visible;
 		}

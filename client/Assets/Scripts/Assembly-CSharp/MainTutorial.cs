@@ -61,6 +61,15 @@ public class MainTutorial : MonoBehaviour
 		});
 	}
 
+	private void OnDestroy()
+	{
+		InputManager.GetButtonDownEvent -= Tutorial06_4;
+		if (PcControls.Enabled)
+		{
+			PcControls.OnWeaponSlotChanged -= Tutorial06_4Pc;
+		}
+	}
+
 	private void CreatePlayer()
 	{
 		PlayerInput playerInput = GameManager.GetController().PlayerInput;
@@ -97,13 +106,18 @@ public class MainTutorial : MonoBehaviour
 		CrosshairUI.SetActive(false);
 	}
 
+	private static string Hint(string touchKey, string pcKey)
+	{
+		return Localization.Get(PcControls.Enabled ? pcKey : touchKey);
+	}
+
 	private void Tutorial01()
 	{
 		vp_Timer.In(1f, () =>
 		{
 			TweenAlpha.Begin(JoystickZone, 1f, 0.5f);
 			Joystick.SetActive(true);
-			UIToast.Show(Localization.Get("Use the joystick to move"), 3f);
+			UIToast.Show(Hint("Use the joystick to move", "Use WASD to move"), 3f);
 			SetWeapons();
 		});
 	}
@@ -113,14 +127,14 @@ public class MainTutorial : MonoBehaviour
 		TweenAlpha.Begin(JoystickZone, 1f, 0f);
 		TweenAlpha.Begin(LookZone, 1f, 0.5f);
 		TouchLook.SetActive(true);
-		UIToast.Show(Localization.Get("Use the right part of the screen to look around"), 3f);
+		UIToast.Show(Hint("Use the right part of the screen to look around", "Use the mouse to look around"), 3f);
 	}
 
 	public void Tutorial03()
 	{
 		TweenAlpha.Begin(LookZone, 1f, 0f);
 		JumpButton.SetActive(true);
-		UIToast.Show(Localization.Get("Use the jump to pass the obstacles"), 3f);
+		UIToast.Show(Hint("Use the jump to pass the obstacles", "Press Space to jump"), 3f);
 	}
 
 	public void Tutorial04()
@@ -146,7 +160,7 @@ public class MainTutorial : MonoBehaviour
 			{
 				FireButton.SetActive(true);
 				CrosshairUI.SetActive(true);
-				UIToast.Show(Localization.Get("Press the button to fire"), 3f);
+				UIToast.Show(Hint("Press the button to fire", "Press the left mouse button to fire"), 3f);
 				InputManager.GetButtonDownEvent += Tutorial06_1;
 			});
 		});
@@ -190,7 +204,7 @@ public class MainTutorial : MonoBehaviour
 	private void Tutorial06_2()
 	{
 		ReloadButton.SetActive(true);
-		UIToast.Show(Localization.Get("Press the button to reload"), 3f);
+		UIToast.Show(Hint("Press the button to reload", "Press R to reload"), 3f);
 		InputManager.GetButtonDownEvent += Tutorial06_3;
 	}
 
@@ -203,10 +217,19 @@ public class MainTutorial : MonoBehaviour
 			{
 				WeaponManager.SetPistolType(3);
 				PlayerInput.instance.PlayerWeapon.UpdateWeaponAll();
-				UIToast.Show(Localization.Get("Switch weapons"), 3f);
+				UIToast.Show(Hint("Switch weapons", "Press 1, 2 or 3 to switch weapons"), 3f);
 				InputManager.GetButtonDownEvent += Tutorial06_4;
+				if (PcControls.Enabled)
+				{
+					PcControls.OnWeaponSlotChanged += Tutorial06_4Pc;
+				}
 			});
 		}
+	}
+
+	private void Tutorial06_4Pc(int slot)
+	{
+		Tutorial06_4("SelectWeapon");
 	}
 
 	private void Tutorial06_4(string button)
@@ -216,6 +239,10 @@ public class MainTutorial : MonoBehaviour
 			return;
 		}
 		InputManager.GetButtonDownEvent -= Tutorial06_4;
+		if (PcControls.Enabled)
+		{
+			PcControls.OnWeaponSlotChanged -= Tutorial06_4Pc;
+		}
 		vp_Timer.In(1f, () =>
 		{
 			UIToast.Show(Localization.Get("Training completed"), 3f);
