@@ -107,52 +107,60 @@ public sealed class Bvh
 
     public bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out float distance, out Vector3 normal)
     {
-        distance = maxDistance;
+        distance = float.IsFinite(maxDistance) && maxDistance > 0f ? maxDistance : 0f;
         normal = Vector3.Zero;
-        if (_tris.Length == 0) return false;
 
-        Vector3 inv = new(
-            direction.X != 0 ? 1f / direction.X : float.PositiveInfinity,
-            direction.Y != 0 ? 1f / direction.Y : float.PositiveInfinity,
-            direction.Z != 0 ? 1f / direction.Z : float.PositiveInfinity);
+        // All ray distances in this API are metres. Normalize once so callers
+        // cannot accidentally turn maxDistance into a parameter-space limit.
+        if (!IsFinite(origin) || !IsFinite(direction) ||
+            !float.IsFinite(maxDistance) || maxDistance <= 0f)
+            return false;
+        float directionLengthSquared = direction.LengthSquared();
+        if (!float.IsFinite(directionLengthSquared) || directionLengthSquared < 1e-12f)
+            return false;
+        direction /= MathF.Sqrt(directionLengthSquared);
 
         bool hit = false;
-        Span<int> stack = stackalloc int[128];
-        int sp = 0;
-        stack[sp++] = 0;
-
-        while (sp > 0)
+        if (_tris.Length > 0)
         {
-            int ni = stack[--sp];
-            ref Node node = ref _nodes[ni];
-            if (!HitBox(node.Min, node.Max, origin, inv, distance)) continue;
+            Span<int> stack = stackalloc int[128];
+            int sp = 0;
+            stack[sp++] = 0;
 
-            if (node.Count > 0)
+            while (sp > 0)
             {
-                for (int i = node.Start; i < node.Start + node.Count; i++)
+                int ni = stack[--sp];
+                ref Node node = ref _nodes[ni];
+                if (!HitBox(node.Min, node.Max, origin, direction, distance)) continue;
+
+                if (node.Count > 0)
                 {
-                    ref Tri t = ref _tris[_order[i]];
-                    if (CullBackfaces && !TwoSided(_order[i]) && Vector3.Dot(t.Normal, direction) >= 0f) continue;
-                    if (!HitTriangle(origin, direction, t, out float td, out Vector3 n)) continue;
-                    if (td >= distance) continue;
-                    distance = td;
-                    normal = n;
-                    hit = true;
+                    for (int i = node.Start; i < node.Start + node.Count; i++)
+                    {
+                        ref Tri t = ref _tris[_order[i]];
+                        if (CullBackfaces && !TwoSided(_order[i]) && Vector3.Dot(t.Normal, direction) >= 0f) continue;
+                        if (!HitTriangle(origin, direction, t, out float td, out Vector3 n)) continue;
+                        if (td >= distance) continue;
+                        distance = td;
+                        normal = n;
+                        hit = true;
+                    }
                 }
-            }
-            else
-            {
-                if (sp + 2 >= stack.Length) continue;
-                stack[sp++] = node.Left;
-                stack[sp++] = node.Right;
+                else
+                {
+                    if (sp + 2 >= stack.Length) continue;
+                    stack[sp++] = node.Left;
+                    stack[sp++] = node.Right;
+                }
             }
         }
 
-        // Primitive colliders (boxes and, on future maps, spheres/capsules).
+        // Primitive colliders must still be queried when a map contains no
+        // triangle meshes (for example, a map made entirely from box colliders).
         for (int i = 0; i < _shapes.Length; i++)
         {
             ref readonly Shape shape = ref _shapes[i];
-            if (!HitBox(shape.Min, shape.Max, origin, inv, distance)) continue;
+            if (!HitBox(shape.Min, shape.Max, origin, direction, distance)) continue;
             if (!Shapes.Raycast(shape, origin, direction, distance, out float t, out Vector3 n)) continue;
             if (t >= distance) continue;
             distance = t;
@@ -191,25 +199,35 @@ public sealed class Bvh
         }
     }
 
-    private static bool HitBox(Vector3 min, Vector3 max, Vector3 origin, Vector3 inv, float maxT)
+    private static bool HitBox(Vector3 min, Vector3 max, Vector3 origin, Vector3 direction, float maxT)
     {
-        float t1 = (min.X - origin.X) * inv.X;
-        float t2 = (max.X - origin.X) * inv.X;
-        float tmin = MathF.Min(t1, t2);
-        float tmax = MathF.Max(t1, t2);
-
-        t1 = (min.Y - origin.Y) * inv.Y;
-        t2 = (max.Y - origin.Y) * inv.Y;
-        tmin = MathF.Max(tmin, MathF.Min(t1, t2));
-        tmax = MathF.Min(tmax, MathF.Max(t1, t2));
-
-        t1 = (min.Z - origin.Z) * inv.Z;
-        t2 = (max.Z - origin.Z) * inv.Z;
-        tmin = MathF.Max(tmin, MathF.Min(t1, t2));
-        tmax = MathF.Min(tmax, MathF.Max(t1, t2));
-
-        return tmax >= MathF.Max(tmin, 0f) && tmin < maxT;
+        // Slab clipping without reciprocal infinities: 0 * infinity is NaN
+        // when an axis-parallel ray starts exactly on a box face.
+        float tmin = 0f;
+        float tmax = maxT;
+        return ClipAxis(origin.X, direction.X, min.X, max.X, ref tmin, ref tmax) &&
+               ClipAxis(origin.Y, direction.Y, min.Y, max.Y, ref tmin, ref tmax) &&
+               ClipAxis(origin.Z, direction.Z, min.Z, max.Z, ref tmin, ref tmax) &&
+               tmax >= tmin && tmin < maxT;
     }
+
+    private static bool ClipAxis(float origin, float direction, float min, float max,
+        ref float tmin, ref float tmax)
+    {
+        if (MathF.Abs(direction) < 1e-8f)
+            return origin >= min && origin <= max;
+
+        float inv = 1f / direction;
+        float a = (min - origin) * inv;
+        float b = (max - origin) * inv;
+        if (a > b) (a, b) = (b, a);
+        tmin = MathF.Max(tmin, a);
+        tmax = MathF.Min(tmax, b);
+        return tmax >= tmin;
+    }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     private static bool Overlaps(Vector3 amin, Vector3 amax, Vector3 bmin, Vector3 bmax)
     {

@@ -21,7 +21,10 @@ internal static class LagCompTests
         Program.AddTest(("hitreg: at 100 ms a shot at the body on screen hits, the live body misses", ShotHitsRewoundBody));
         Program.AddTest(("hitreg: history rewinds to the right moment and never past its ends", HistoryWindow));
         Program.AddTest(("hitreg: a respawn or teleport wipes the history, a rewound body cannot be hit at the old spot", HistoryResetsOnTeleport));
+        Program.AddTest(("hitreg: respawn always clears old position samples, even at a nearby spawn", HistoryClearsOnRespawn));
         Program.AddTest(("hitreg: the rewind window is the client render delay plus the measured trip", RewindWindow));
+        Program.AddTest(("hitreg: invalid history samples are ignored and invalid rewind times use newest sample", InvalidHistoryInputs));
+        Program.AddTest(("hitreg: history ring wrap retains exactly the newest 64 samples", HistoryRingWrap));
     }
 
     /// <summary>
@@ -129,6 +132,54 @@ internal static class LagCompTests
         // Respawn goes through the same guard: a backwards clock also resets.
         h.Record(9f, new Vector3(-5f, 0f, 0f), true);
         Check.Eq(1, h.Count, "history restarts when time jumps backwards");
+    }
+
+    private static void HistoryClearsOnRespawn()
+    {
+        using Arena a = new();
+        Player target = a.AddDummy(2);
+        target.History.Record(a.Now - 0.2f, target.Position, true);
+        target.History.Record(a.Now - 0.1f, target.Position + new Vector3(0.5f, 0f, 0f), true);
+        Check.Eq(2, target.History.Count, "pre-respawn samples are present");
+
+        // The next spawn can be close to the previous one; distance-based
+        // teleport detection alone is therefore not a reliable life boundary.
+        a.Room.Respawn(target, a.Now + 0.01f);
+        Check.Eq(0, target.History.Count, "respawn clears every sample regardless of spawn distance");
+        Check.Near(target.Position.X, target.History.At(a.Now, target.Position).X, 1e-4f,
+            "an empty post-respawn history falls back to the current authoritative position");
+    }
+
+    private static void InvalidHistoryInputs()
+    {
+        PositionHistory h = new();
+        Vector3 trusted = new(2f, 3f, 4f);
+        h.Record(1f, trusted, true);
+
+        h.Record(float.NaN, new Vector3(9f, 9f, 9f), false);
+        h.Record(2f, new Vector3(float.PositiveInfinity, 0f, 0f), false);
+        Check.Eq(1, h.Count, "invalid time and non-finite position do not enter the history");
+        Check.Near(2f, h.At(float.NaN, Vector3.Zero).X, 1e-4f,
+            "NaN rewind time falls back to newest trusted position");
+        Check.Near(2f, h.At(float.PositiveInfinity, Vector3.Zero).X, 1e-4f,
+            "infinite rewind time falls back to newest trusted position");
+    }
+
+    private static void HistoryRingWrap()
+    {
+        PositionHistory h = new();
+        // More than one full ring: the oldest six samples must be overwritten,
+        // while interpolation and clamping still use chronological order.
+        for (int i = 0; i < 70; i++)
+            h.Record(i * 0.1f, new Vector3(i, 0f, 0f), true);
+
+        Check.Eq(64, h.Count, "the ring never grows beyond its fixed capacity");
+        Check.Near(6f, h.At(0.5f, Vector3.Zero).X, 1e-3f,
+            "times older than the wrapped ring clamp to the oldest retained sample");
+        Check.Near(6.5f, h.At(0.65f, Vector3.Zero).X, 1e-2f,
+            "interpolation walks the wrapped ring in chronological order");
+        Check.Near(69f, h.At(6.9f, Vector3.Zero).X, 1e-3f,
+            "the newest sample remains available after wraparound");
     }
 
     private static void RewindWindow()

@@ -39,6 +39,11 @@ public sealed class PositionHistory
 
     public void Record(float time, Vector3 feet, bool grounded)
     {
+        // Never let malformed simulation state poison the rewind ring. The
+        // caller keeps its current authoritative position; an invalid sample
+        // is simply omitted rather than becoming a target position for shots.
+        if (!float.IsFinite(time) || !IsFinite(feet)) return;
+
         // A respawn or a teleport jumps thousands of units instantly. Keeping
         // the old samples would let a rewind pull a body back to where it used
         // to stand, so a large or backwards jump restarts the history.
@@ -71,6 +76,9 @@ public sealed class PositionHistory
     {
         if (_count == 0) return fallback;
         HistorySample newest = _samples[_newest];
+        // A malformed rewind timestamp must not walk the ring or interpolate
+        // with NaN. Use the newest trusted sample instead.
+        if (!float.IsFinite(time)) return newest.Feet;
         if (time >= newest.Time || _count == 1) return newest.Feet;
 
         int newer = _newest;
@@ -92,4 +100,7 @@ public sealed class PositionHistory
         // Older than anything kept: the oldest sample is the best guess.
         return _samples[( _newest - (_count - 1) + Size * 2) % Size].Feet;
     }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 }

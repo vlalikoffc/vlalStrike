@@ -44,6 +44,14 @@ public sealed class Player
     public float MoveAcc;
     public float Yaw;
     public float Pitch;
+    // Server stores the latest validated camera orientation; sensitivity is client-side.
+    public bool AimInitialized;
+    public float LastAimUpdate;
+    // Session-local evidence; persistence and trust policy remain owner-managed.
+    public OccludedShotEvidence OccludedShots;
+    public int OccludedShotCount;
+    public int OccludedShotAlerts;
+    public AntiCheatProfile AntiCheat { get; set; } = new();
     public bool Grounded;
     /// <summary>
     /// Where this body stood on the last few ticks, used to rewind shots to
@@ -101,6 +109,8 @@ public sealed class Player
     public float MoveX;
     public float MoveZ;
     public byte Buttons;
+    /// <summary>A jump press edge received between server simulation steps.</summary>
+    public bool PendingJumpPress;
     public bool Crouch;
     public readonly List<int> Cache = new();
     public float JoinedAt;
@@ -242,6 +252,7 @@ public sealed class Room
 
     public void AddPlayer(Player player, float now)
     {
+        player.AntiCheat = new AntiCheatProfile();
         player.JoinedAt = now;
         player.LastInputTime = now;
         player.LastPosTime = now;
@@ -418,24 +429,31 @@ public sealed class Room
 
                 if (input != null)
                 {
-                    // v7: the client only sends controls. Every accepted frame
-                    // is simulated here with the client dt, so position, speed
-                    // and gravity stay server-owned. No frames this tick means
-                    // "keep the last controls" (packet jitter), never a reset.
+                    // v7: the client only sends controls. Accepted frames update
+                    // the latest control state; movement advances exclusively on
+                    // server tick time through the shared fixed-step motor. Client
+                    // dt is telemetry only. No frames this tick means "keep the
+                    // last controls" (packet jitter), never a reset.
                     p.PosDriven = false;
                     int frames = input.Drain(_inputFrames, PlayerInputQueue.MaxPerTick);
+                    float requestedYaw = p.Yaw;
+                    float requestedPitch = p.Pitch;
                     for (int i = 0; i < frames; i++)
                     {
                         InputFrame frame = _inputFrames[i];
                         p.MoveX = frame.MoveX;
                         p.MoveZ = frame.MoveZ;
-                        p.Yaw = frame.Yaw;
-                        p.Pitch = frame.Pitch;
+                        requestedYaw = frame.Yaw;
+                        requestedPitch = frame.Pitch;
+                        if ((frame.Buttons & Protocol.BtnJump) != 0 && (p.Buttons & Protocol.BtnJump) == 0)
+                            p.PendingJumpPress = true;
                         p.Buttons = frame.Buttons;
                         p.Crouch = (frame.Buttons & Protocol.BtnCrouch) != 0;
                         p.LastInputSeq = frame.Seq;
                         p.LastInputTime = now;
                     }
+                    if (frames > 0)
+                        ApplyAimInput(p, requestedYaw, requestedPitch, now, dt);
 
                     // The body advances on the client's fixed step, not on packet
                     // arrival: a tick with three frames and a tick with none both
@@ -700,8 +718,9 @@ public sealed class Room
 
     public void Respawn(Player p, float now)
     {
-        // Кадры, накопленные до смерти, не должны проигрываться после спавна.
+        // Neither queued input nor pre-death positions may leak into the new life.
         PlayerInputs.Find(p.Id)?.Clear();
+        p.History.Clear();
         p.Alive = true;
         p.Velocity = Vector3.Zero;
         p.SpawnProtect = now + 2f;
@@ -710,6 +729,7 @@ public sealed class Room
         // next tick and loops respawn -> dead -> respawn.
         p.LastInputTime = now;
         p.Buttons = 0;
+        p.PendingJumpPress = false;
         p.Crouch = false;
         p.Grounded = false;
         p.MoveX = 0f;
@@ -886,7 +906,7 @@ public sealed class Room
         {
             MoveX = p.MoveX,
             MoveZ = p.MoveZ,
-            Buttons = MoveButtonsOf(p.Buttons),
+            Buttons = MoveButtonsOf(p.PendingJumpPress ? (byte)(p.Buttons | Protocol.BtnJump) : p.Buttons),
             Yaw = p.Yaw,
             Pitch = p.Pitch,
             Dt = dt,
@@ -898,6 +918,7 @@ public sealed class Room
         if (p.Zombie) cfg.PlayerSpeed = 0.2f;
         float mass = p.Zombie ? 0f : WeaponFor(p, SlotOf(p)).Mass;
 
+        p.PendingJumpPress = false;
         p.Motor.Position = p.Position;
         MoveSim.Step(ref p.Motor, in input, in cfg, mass, IsClimbVolume(p.Position), _world);
         p.Position = p.Motor.Position;
@@ -914,6 +935,11 @@ public sealed class Room
         float horizontal = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Z * p.Velocity.Z);
         if (horizontal > MaxHorizontal)
         {
+            // This threshold is above the shared motor's documented terminal
+            // speed. Record only a server-simulated invariant violation; packet
+            // jitter, input rate, aim sensitivity and client device telemetry do
+            // not enter this detector. The profile deduplicates this category.
+            p.AntiCheat.Record(AntiCheatSignalKind.ServerMovementViolation, 0, now, 0.90f, Id);
             float scale = MaxHorizontal / horizontal;
             p.Velocity.X *= scale;
             p.Velocity.Z *= scale;
@@ -1046,6 +1072,7 @@ public sealed class Room
         p.Grounded = false;
         p.Motor = MoveState.Create(trigger.To);
         p.MoveAcc = 0f;
+        p.PendingJumpPress = false;
         if (MathF.Abs(trigger.Yaw) > 0.01f) p.Yaw = trigger.Yaw;
         p.LastPosTime = now;
         p.NextTeleportAt = now + 1.5f;
@@ -1235,7 +1262,27 @@ public sealed class Room
             if (pellet == 0) firstDir = dir;
 
             float maxDist = weapon.Distance;
-            if (Map.Bvh.Raycast(eye, dir, maxDist, out float worldDist, out _)) maxDist = worldDist;
+            bool worldBlocked = Map.Bvh.Raycast(eye, dir, maxDist, out float worldDist, out _);
+            if (worldBlocked)
+            {
+                // A target intersected by the same ray beyond the first world
+                // surface is evidence of an attempted wall shot, not a hit.
+                // Inspect only the first pellet so a shotgun trigger counts once.
+                if (pellet == 0 &&
+                    Collision.RayPlayers(eye, dir, weapon.Distance, candidates,
+                        out int occludedTargetId, out float targetDistance, out _) &&
+                    targetDistance > worldDist + 0.15f)
+                {
+                    p.OccludedShotCount++;
+                    if (p.OccludedShots.Register(occludedTargetId, now))
+                    {
+                        p.OccludedShotAlerts++;
+                        p.AntiCheat.Record(AntiCheatSignalKind.RepeatedOccludedShot, occludedTargetId, now, 0.65f, Id);
+                        Console.WriteLine($"[anticheat] repeated wall-shot evidence player={p.Id} target={occludedTargetId} alerts={p.OccludedShotAlerts} trust={p.AntiCheat.TrustScore}");
+                    }
+                }
+                maxDist = worldDist;
+            }
 
             bool playerHit = Collision.RayPlayers(eye, dir, maxDist, candidates,
                 out int hitId, out _, out Vector3 hitPoint);
@@ -1467,10 +1514,23 @@ public sealed class Room
         p.LastInputTime = now;
         p.MoveX = Math.Clamp(moveX, -1f, 1f);
         p.MoveZ = Math.Clamp(moveZ, -1f, 1f);
-        if (float.IsFinite(yaw)) p.Yaw = yaw % 360f;
-        if (float.IsFinite(pitch)) p.Pitch = Math.Clamp(pitch, -89f, 89f);
+        ApplyAimInput(p, yaw, pitch, now, now - p.LastAimUpdate);
         p.Buttons = buttons;
         p.Crouch = (buttons & Protocol.BtnCrouch) != 0;
+    }
+
+    private static void ApplyAimInput(Player p, float requestedYaw, float requestedPitch, float now, float elapsed)
+    {
+        if (!float.IsFinite(requestedYaw) || !float.IsFinite(requestedPitch) || !float.IsFinite(now))
+            return;
+
+        // Sensitivity is configured by the player and cannot be inferred from
+        // angle/time alone. Do not rate-clamp legitimate fast camera movement.
+        // Keep only finite-value validation and protocol angle normalization.
+        p.Yaw = AimRules.NormalizeYaw(requestedYaw);
+        p.Pitch = Math.Clamp(requestedPitch, -89f, 89f);
+        p.AimInitialized = true;
+        p.LastAimUpdate = now;
     }
 
     public void SetPosition(Player p, float x, float y, float z, float yaw, float pitch, float now)
@@ -1526,8 +1586,7 @@ public sealed class Room
         p.Grounded = Collision.CheckGround(Map, pos);
         p.PosDriven = true;
         p.LastPosTime = now;
-        if (float.IsFinite(yaw)) p.Yaw = yaw % 360f;
-        if (float.IsFinite(pitch)) p.Pitch = Math.Clamp(pitch, -89f, 89f);
+        ApplyAimInput(p, yaw, pitch, now, now - p.LastAimUpdate);
 
         float moved = (pos - old).Length();
         if (Verbose && now - p.LastPosLog > 0.2f && moved > 0.15f)
