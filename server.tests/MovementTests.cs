@@ -25,6 +25,12 @@ internal static class MovementTests
         Program.AddTest(("server move: standing rest is one skin width above the floor", ServerGroundSkin));
         Program.AddTest(("server move: a wall stops the capsule at its radius", ServerWall));
         Program.AddTest(("server move: a 30 Hz tick moves the same distance as 50 Hz", ServerTickRateIndependent));
+        Program.AddTest(("server room: queued-input movement stays stable at 30 Hz and 50 Hz", RoomTickRateIndependent));
+        Program.AddTest(("server room: bursty queued input preserves movement under packet jitter", RoomInputJitterIndependent));
+        Program.AddTest(("server room: a jump tap survives press and release in one input batch", RoomBatchedJumpTap));
+        Program.AddTest(("server room: legal jump and elevated-step traversal do not reduce trust", RoomVerticalPhysicsKeepsTrust));
+        Program.AddTest(("server room: diagonal maximum input and held jump remain server-bounded", RoomDiagonalInputAndHeldJumpStayBounded));
+        Program.AddTest(("server input: an impossible sequence jump is dropped without poisoning the session", InputSequenceJumpCannotPoisonQueue));
     }
 
     private static MoveConfig Config() => MoveConfig.CreateDefault();
@@ -197,6 +203,276 @@ internal static class MovementTests
 
         float difference = MathF.Abs(fast.Position.Z - slow.Position.Z);
         Check.True(difference < 0.12f, $"30 Hz and 50 Hz paths differ by {difference:F3} m");
+    }
+
+    private static void RoomTickRateIndependent()
+    {
+        float at30Hz = SimulateRoomAtRate(30);
+        float at50Hz = SimulateRoomAtRate(50);
+
+        Check.True(at30Hz > 1f && at50Hz > 1f, "both room tick rates move the player");
+        Check.True(MathF.Abs(at30Hz - at50Hz) < 0.15f,
+            $"room integration differs by {MathF.Abs(at30Hz - at50Hz):F3} m (30 Hz={at30Hz:F3}, 50 Hz={at50Hz:F3})");
+    }
+
+    private static void RoomBatchedJumpTap()
+    {
+        using Arena arena = new(GameMode.Tdm, Builder.Flat());
+        Player player = arena.P;
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+
+        try
+        {
+            // Isolate batching from spawn/ground-acquisition timing.
+            player.Motor.Position = player.Position;
+            player.Motor.Grounded = true;
+            player.Motor.HadGround = true;
+            player.Motor.GroundNormal = Vector3.UnitY;
+            player.Motor.GroundAngle = 0f;
+            player.Grounded = true;
+
+            Vector3 start = player.Position;
+            queue.BeginTick();
+            Check.Eq(InputAccept.Accepted,
+                queue.Enqueue(1, 1, 0f, 0f, player.Yaw, player.Pitch, Protocol.BtnJump),
+                "jump press frame is accepted");
+            Check.Eq(InputAccept.Accepted,
+                queue.Enqueue(2, 1, 0f, 0f, player.Yaw, player.Pitch, 0),
+                "jump release frame is accepted");
+
+            // At 30 Hz both client frames are drained before one 20 ms step.
+            arena.Step(1f / 30f, 1f / 30f);
+
+            Check.True(player.Position.Y > start.Y + 0.08f,
+                $"batched jump tap produces upward movement (delta={player.Position.Y - start.Y:F3} m)");
+            Check.True(!player.Motor.JumpDone,
+                "the motor records the jump even though the final button state is released");
+            Check.True(!player.PendingJumpPress, "the queued jump edge is consumed exactly once");
+            Check.Eq(100, player.AntiCheat.TrustScore,
+                "a legitimate queued jump does not reduce anti-cheat trust");
+        }
+        finally
+        {
+            PlayerInputs.Remove(player.Id);
+        }
+    }
+
+    private static void RoomVerticalPhysicsKeepsTrust()
+    {
+        using Arena arena = new(GameMode.Tdm, Builder.Stair(0.28f));
+        Player player = arena.P;
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+
+        try
+        {
+            // Exercise the real room/motor path, including a jump and a legal
+            // low step. These vertical transitions are server-simulated and
+            // must not be interpreted as a speed or trust violation.
+            player.Position = new Vector3(0f, 0.08f, 0f);
+            player.Motor = MoveState.Create(player.Position);
+            player.Motor.Grounded = true;
+            player.Motor.HadGround = true;
+            player.Motor.GroundNormal = Vector3.UnitY;
+            player.Motor.GroundAngle = 0f;
+            player.Grounded = true;
+            player.Yaw = 0f;
+
+            uint sequence = 0;
+            for (int tick = 0; tick < 125; tick++)
+            {
+                queue.BeginTick();
+                byte buttons = tick == 0 ? Protocol.BtnJump : (byte)0;
+                Check.Eq(InputAccept.Accepted,
+                    queue.Enqueue(++sequence, 1, 0f, 1f, 0f, 0f, buttons),
+                    "server accepts the ordered movement frame");
+
+                arena.Step(1f / 50f, 1f / 50f);
+            }
+
+            Check.True(player.Position.Z > 3f,
+                $"server motor traverses the low step (z={player.Position.Z:F2})");
+            Check.True(float.IsFinite(player.Position.Y),
+                "jump and step traversal keep vertical position finite");
+            Check.Eq(AntiCheatProfile.InitialTrust, player.AntiCheat.TrustScore,
+                "legal jump and elevated-step traversal do not reduce trust");
+        }
+        finally
+        {
+            PlayerInputs.Remove(player.Id);
+        }
+    }
+
+    private static void InputSequenceJumpCannotPoisonQueue()
+    {
+        PlayerInputQueue queue = new();
+        Check.Eq(InputAccept.Accepted,
+            queue.Enqueue(1, 1, 0f, 0f, 0f, 0f, 0),
+            "the initial ordered frame is accepted");
+
+        Check.Eq(InputAccept.SequenceJump,
+            queue.Enqueue(uint.MaxValue, 1, 0f, 0f, 0f, 0f, 0),
+            "an implausible forward sequence jump is rejected");
+        Check.Eq((uint)1, queue.LastAccepted,
+            "a rejected sequence jump must not advance the accepted sequence");
+        Check.Eq(InputAccept.Accepted,
+            queue.Enqueue(2, 1, 0f, 0f, 0f, 0f, 0),
+            "the next legitimate frame remains acceptable");
+        Check.Eq((long)1, queue.DroppedSequenceJump,
+            "the sequence-jump diagnostic counter increments exactly once");
+        Check.Eq((long)1, queue.DroppedTotal,
+            "the aggregate drop counter includes sequence jumps");
+    }
+
+
+    private static void RoomDiagonalInputAndHeldJumpStayBounded()
+    {
+        using Arena arena = new(GameMode.Tdm, Builder.Flat());
+        Player player = arena.P;
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+
+        try
+        {
+            // Start from a known grounded motor state, then drive the actual
+            // Room -> input queue -> shared motor path with diagonal full-scale
+            // controls and a continuously held jump button.
+            player.Position = new Vector3(0f, 0.08f, 0f);
+            player.Motor = MoveState.Create(player.Position);
+            player.Motor.Grounded = true;
+            player.Motor.HadGround = true;
+            player.Motor.GroundNormal = Vector3.UnitY;
+            player.Motor.GroundAngle = 0f;
+            player.Grounded = true;
+
+            uint sequence = 0;
+            for (int tick = 0; tick < 125; tick++)
+            {
+                queue.BeginTick();
+                Check.Eq(InputAccept.Accepted,
+                    queue.Enqueue(++sequence, 1, 4f, 4f, 0f, 0f, Protocol.BtnJump),
+                    "server accepts bounded diagonal movement input");
+
+                arena.Step(1f / 50f, 1f / 50f);
+
+                float horizontal = MathF.Sqrt(
+                    player.Velocity.X * player.Velocity.X +
+                    player.Velocity.Z * player.Velocity.Z);
+                Check.True(float.IsFinite(horizontal) && horizontal <= 9.01f,
+                    $"server motor keeps horizontal speed bounded (speed={horizontal:F3} m/s)");
+                Check.True(float.IsFinite(player.Position.Y),
+                    "held jump keeps vertical position finite");
+            }
+
+            Check.True(player.Grounded,
+                "holding jump cannot repeatedly launch the player after the initial jump");
+            Check.Eq(AntiCheatProfile.InitialTrust, player.AntiCheat.TrustScore,
+                "legal diagonal input and a held jump do not reduce trust");
+        }
+        finally
+        {
+            PlayerInputs.Remove(player.Id);
+        }
+    }
+
+    private static void RoomInputJitterIndependent()
+    {
+        foreach (int tickRate in new[] { 30, 50 })
+        {
+            float regular = SimulateRoomAtRate(tickRate);
+            float bursty = SimulateRoomWithInputBursts(tickRate);
+            float difference = MathF.Abs(regular - bursty);
+            Check.True(difference < 0.15f,
+                $"{tickRate} Hz burst delivery differs by {difference:F3} m (regular={regular:F3}, bursty={bursty:F3})");
+        }
+    }
+
+    private static float SimulateRoomWithInputBursts(int tickRate)
+    {
+        using Arena arena = new(GameMode.Tdm, Builder.Flat());
+        Player player = arena.P;
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+
+        try
+        {
+            Vector3 start = player.Position;
+            uint sequence = 0;
+            int burstEveryTicks = tickRate == 30 ? 2 : 5;
+            int framesPerBurst = burstEveryTicks * 60 / tickRate;
+
+            // Deliver the same 60 Hz continuous input in ordered bursts:
+            // 30 Hz: four frames every two ticks; 50 Hz: six every five.
+            // This models packet batching/jitter without reordering sequence IDs.
+            for (int tick = 0; tick < tickRate * 2; tick++)
+            {
+                queue.BeginTick();
+                if (tick % burstEveryTicks == 0)
+                {
+                    for (int i = 0; i < framesPerBurst; i++)
+                    {
+                        InputAccept accepted = queue.Enqueue(++sequence, 1, 0f, 1f, 0f, 0f, 0);
+                        Check.Eq(InputAccept.Accepted, accepted, "ordered burst frame is accepted");
+                    }
+                }
+
+                float dt = 1f / tickRate;
+                arena.Step(dt, dt);
+            }
+
+            Check.Eq((uint)120, sequence, "all two seconds of 60 Hz client input were delivered");
+            Check.Eq(100, player.AntiCheat.TrustScore,
+                "ordered burst delivery and packet jitter do not reduce anti-cheat trust");
+            return player.Position.Z - start.Z;
+        }
+        finally
+        {
+            PlayerInputs.Remove(player.Id);
+        }
+    }
+
+    private static float SimulateRoomAtRate(int tickRate)
+    {
+        using Arena arena = new(GameMode.Tdm, Builder.Flat());
+        Player player = arena.P;
+        PlayerInputQueue queue = PlayerInputs.GetOrCreate(player.Id);
+        queue.Reset();
+
+        try
+        {
+            Vector3 start = player.Position;
+            float frameAccumulator = 0f;
+            uint sequence = 0;
+
+            // Model a 60 Hz client feeding the real Room.Tick integration.
+            // At 30 Hz, two input frames arrive per server tick; at 50 Hz,
+            // the 1/2-frame pattern is distributed over each five-tick window.
+            for (int tick = 0; tick < tickRate * 2; tick++)
+            {
+                queue.BeginTick();
+                frameAccumulator += 60f / tickRate;
+                int frames = (int)MathF.Floor(frameAccumulator + 1e-4f);
+                frameAccumulator -= frames;
+
+                for (int i = 0; i < frames; i++)
+                {
+                    InputAccept accepted = queue.Enqueue(++sequence, 1, 0f, 1f, 0f, 0f, 0);
+                    Check.Eq(InputAccept.Accepted, accepted, "normal-rate client input is accepted");
+                }
+
+                float dt = 1f / tickRate;
+                arena.Step(dt, dt);
+            }
+
+            Check.Eq(100, player.AntiCheat.TrustScore,
+                "normal 60 Hz input at varying server tick rates does not reduce anti-cheat trust");
+            return player.Position.Z - start.Z;
+        }
+        finally
+        {
+            PlayerInputs.Remove(player.Id);
+        }
     }
 
     // --------------------------------------------------------------- geometry

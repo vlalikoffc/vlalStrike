@@ -74,6 +74,7 @@ public static class Protocol
     public const byte BtnCrouch = 2;
     public const byte BtnFire = 4;
     public const byte BtnReload = 8;
+    public const byte ValidInputButtons = BtnJump | BtnCrouch | BtnFire | BtnReload;
 
     public const string ConnectionKey = "vlalstrike";
     public const string DiscoveryRequest = "VLSQ1";

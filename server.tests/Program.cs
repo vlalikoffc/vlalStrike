@@ -93,6 +93,8 @@ internal static class Program
         Tests.Add(("weapon: an id of another class or an unknown id is refused whole", WrongClassWeaponRejected));
         Tests.Add(("death: no input works while dead, server respawns on its own timer", DeathAndServerRespawn));
         Tests.Add(("anticheat: input/position cannot set hp, team, alive or move a dead body", InputCannotForgeState));
+        Tests.Add(("anticheat: wall-shot evidence requires repeated blocked shots at one target", OccludedShotEvidenceWindow));
+        Tests.Add(("anticheat: high-sensitivity aim rotations are not rate limited", AimFastSensitivityAllowed));
         Tests.Add(("idle: silent session is removed from the room, pinging one is not (--idle-timeout 5)", IdleTimeoutKicksSilentPlayer));
         Tests.Add(("input queue: seq order, duplicates and rollbacks are dropped", InputQueueSeqOrder));
         Tests.Add(("input queue: at most 8 frames per server tick, drain does not reset the window", InputQueuePerTickLimit));
@@ -109,13 +111,69 @@ internal static class Program
         MoveTests.Register();
         MovementTests.Register();
         LagCompTests.Register();
+        BvhRaycastTests.Register();
+        MapGeometryTests.Register();
         SpreadTests.Register();
         WeaponUpgradeTests.Register();
+        AntiCheatProfileTests.Register();
+        ProtocolAnomalyTrackerTests.Register();
         Tests.Add(("geometry: Unity collision dumps match their manifest and load through MapStore", GeometryDumpsLoad));
         Tests.Add(("geometry: server BVH replays every Unity ray (hit/miss exact, 1 mm on solid hits)", GeometryRayParity));
     }
 
     // ---------------------------------------------------------------- ammo
+
+    private static void AimFastSensitivityAllowed()
+    {
+        using Arena a = new();
+        Player p = a.P;
+
+        p.Yaw = 0f;
+        p.Pitch = 0f;
+        p.AimInitialized = false;
+        p.LastAimUpdate = 0f;
+        a.Room.SetInput(p, p.LastInputSeq + 1, 0f, 0f, 0f, 0f, 0, a.Now);
+        Check.Near(0f, p.Yaw, 0.001f, "initial camera alignment");
+
+        // A fast physical swipe/high sensitivity can legitimately rotate
+        // farther than the former per-second cap in a short interval.
+        a.Now += 0.01f;
+        a.Room.SetInput(p, p.LastInputSeq + 1, 0f, 0f, 270f, 75f, 0, a.Now);
+        Check.Near(270f, p.Yaw, 0.02f, "fast yaw is accepted without sensitivity assumptions");
+        Check.Near(75f, p.Pitch, 0.02f, "fast pitch is accepted without sensitivity assumptions");
+
+        // Angle wraparound remains normalized and the legacy path follows the
+        // same validation policy, without a hidden rate limiter.
+        a.Now += 0.01f;
+        a.Room.SetPosition(p, p.Position.X, p.Position.Y, p.Position.Z, -90f, -80f, a.Now);
+        Check.Near(270f, p.Yaw, 0.02f, "negative yaw normalizes across wraparound");
+        Check.Near(-80f, p.Pitch, 0.02f, "legacy camera input is not rate limited");
+    }
+
+
+    private static void OccludedShotEvidenceWindow()
+    {
+        OccludedShotEvidence evidence = default;
+
+        Check.True(!evidence.Register(1, -1f), "negative server timestamp is rejected");
+        Check.True(!evidence.Register(1, float.NaN), "NaN server timestamp is rejected");
+        Check.True(!evidence.Register(1, float.PositiveInfinity), "infinite server timestamp is rejected");
+
+        Check.True(!evidence.Register(7, 10f), "first blocked shot is not an alert");
+        Check.True(!evidence.Register(7, 11f), "second blocked shot is not an alert");
+        Check.True(!evidence.Register(8, 11.5f), "changing target starts a fresh evidence window");
+        Check.True(!evidence.Register(8, 12f), "second shot at the new target is not an alert");
+        Check.True(!evidence.Register(8, 13f), "third shot at the new target is not an alert");
+        Check.True(evidence.Register(8, 13.1f), "fourth repeated blocked shot triggers evidence");
+        Check.True(!evidence.Register(8, 13.2f), "evidence counter resets after an alert");
+
+        evidence.Reset();
+        Check.True(!evidence.Register(9, 20f), "new window starts clean");
+        Check.True(!evidence.Register(9, 33f), "expired evidence window resets instead of alerting");
+        Check.True(!evidence.Register(9, 34f), "expired window does not carry old counts");
+        Check.True(!evidence.Register(9, 35f), "third shot in fresh window remains below threshold");
+        Check.True(evidence.Register(9, 36f), "fourth shot in fresh window triggers");
+    }
 
     private static void AmmoSpawnLoadout()
     {
@@ -800,6 +858,7 @@ internal static class Program
 
         using TestClient active = new(port, server, "idleA");
         using TestClient silent = new(port, server, "idleB");
+        using TestClient noisy = new(port, server, "idleUnknownTraffic");
         try
         {
             active.WaitConnected();
@@ -810,35 +869,61 @@ internal static class Program
             silent.Hello();
             silent.SetName();
             (_, int silentId) = silent.Join(roomId);
+            noisy.WaitConnected();
+            noisy.Hello();
+            noisy.SetName();
+            (_, int noisyId) = noisy.Join(roomId);
 
             Room? room = server.Rooms.Get(roomId);
             Check.True(room != null, "room exists");
-            Check.Eq(2, room!.PlayerCount, "both clients joined the room");
+            Check.Eq(3, room!.PlayerCount, "all three clients joined the room");
 
             float start = server.Now;
             float nextPing = 0f;
+            float nextUnknown = 0f;
             while (server.Now - start < 6.5f)
             {
                 active.Pump();
                 silent.Pump();
+                noisy.Pump();
                 if (server.Now >= nextPing)
                 {
                     active.Ping();
                     nextPing = server.Now + 0.3f;
                 }
+
+                // Unknown packet IDs are deliberately sent below the flood
+                // threshold. They must not refresh the idle timer.
+                if (server.Now - start < 4.5f && server.Now >= nextUnknown)
+                {
+                    NetDataWriter unknown = new();
+                    unknown.Put((byte)255);
+                    noisy.Send(unknown);
+
+                    // A known packet with a truncated fixed-size body is also
+                    // invalid activity, even when the missing body leaves zero
+                    // unread bytes after the type byte has been consumed.
+                    NetDataWriter truncatedInput = new();
+                    truncatedInput.Put(Protocol.CInput);
+                    noisy.Send(truncatedInput);
+                    nextUnknown = server.Now + 0.3f;
+                }
+
                 server.Tick(server.Now, 0.02f);
                 Thread.Sleep(20);
             }
 
             Room after = server.Rooms.Get(roomId)!;
             Check.True(!after.Players.ContainsKey(silentId), "silent client was removed after --idle-timeout 5");
-            Check.True(after.Players.ContainsKey(activeId), "client that keeps sending packets stays");
+            Check.True(!after.Players.ContainsKey(noisyId), "unknown and truncated packets do not keep an idle client alive");
+            Check.True(after.Players.ContainsKey(activeId), "client that sends valid packets stays");
             Check.Eq(1, after.PlayerCount, "room keeps exactly the active player");
         }
         finally
         {
             active.Stop();
             silent.Stop();
+            noisy.Stop();
             server.Stop();
         }
     }
@@ -939,22 +1024,23 @@ internal static class Program
     {
         PlayerInputQueue q = new();
         q.BeginTick();
-        Check.Eq(InputAccept.Accepted, q.Enqueue(1, 1, 5f, -9f, 765f, 200f, 0xFF), "finite frame is accepted");
+        Check.Eq(InputAccept.Accepted, q.Enqueue(1, 1, 5f, -9f, 765f, 200f, Protocol.ValidInputButtons), "finite frame is accepted");
 
         InputFrame frame = default;
         Check.True(q.TryDequeue(out frame), "frame is queued");
         Check.Eq(1f, frame.MoveX, "moveX is clamped to 1");
         Check.Eq(-1f, frame.MoveZ, "moveZ is clamped to -1");
-        Check.Eq(45f, frame.Yaw, "yaw wraps like Room.SetInput (765 % 360)");
+        Check.Eq(45f, frame.Yaw, "yaw wraps into [0, 360)");
         Check.Eq(89f, frame.Pitch, "pitch is clamped to 89");
-        Check.Eq((byte)0xFF, frame.Buttons, "buttons keep reload/crouch bits untouched");
+        Check.Eq(Protocol.ValidInputButtons, frame.Buttons, "only defined gameplay button bits are accepted");
 
         q.BeginTick();
         Check.Eq(InputAccept.Invalid, q.Enqueue(2, 1, float.NaN, 0f, 0f, 0f, 0), "NaN move is rejected");
         Check.Eq(InputAccept.Invalid, q.Enqueue(3, 1, 0f, 0f, float.PositiveInfinity, 0f, 0), "infinite yaw is rejected");
+        Check.Eq(InputAccept.Invalid, q.Enqueue(4, 1, 0f, 0f, 0f, 0f, 0x80), "undefined button bits are rejected");
         Check.Eq(1u, q.LastAccepted, "invalid frames do not advance the ack");
         Check.Eq(0, q.Pending, "invalid frames never enter the queue");
-        Check.Eq(2L, q.DroppedInvalid, "invalid frames are counted");
+        Check.Eq(3L, q.DroppedInvalid, "invalid frames are counted");
     }
 
     // ------------------------------------------------------- protocol v7 wire
@@ -1385,6 +1471,7 @@ internal static class Program
         int triggerMeshTris = 0;
         int convexShapes = 0;
         List<string> problems = new();
+        List<string> grazingProblems = new();
 
         foreach (JsonElement e in manifest.RootElement.GetProperty("maps").EnumerateArray())
         {
@@ -1458,6 +1545,16 @@ internal static class Program
                     if (delta > grazingMax) grazingMax = delta;
                     if (delta <= 1e-3f) continue;
                     grazingOver++;
+                    if (grazingProblems.Count < 8)
+                    {
+                        Vector3 unityPoint = ReadVec(ray.GetProperty("p"));
+                        grazingProblems.Add(label + ": Unity '" + ray.GetProperty("n").GetString() +
+                            "' d=" + expectedDistance.ToString("F4") + ", server " +
+                            Describe(map, origin, direction, maxDistance) +
+                            ", delta=" + delta.ToString("F4") + " m, |cos|=" + cosine.ToString("E3") +
+                            ", point-plane gap=" + (PlaneGap(map, unityPoint) * 1e6f).ToString("F1") +
+                            " um, o=" + origin + " d=" + direction);
+                    }
                 }
 
                 if (problems.Count < 8)
@@ -1486,10 +1583,12 @@ internal static class Program
                           ", over 1 mm: " + grazingOver + ", maxDelta=" + grazingMax.ToString("E3") + " m");
         Console.WriteLine("     dumps: triggerMeshes=" + triggerMeshShapes + " triggerMeshTris=" + triggerMeshTris +
                           " convexMeshes=" + convexShapes);
+        foreach (string issue in grazingProblems) Console.WriteLine("       grazing detail: " + issue);
         Check.True(maps > 0 && totalRays > 0, "no ray probes to compare");
         Check.True(hitMismatch == 0, hitMismatch + " rays disagree on hit/miss: " + string.Join(" | ", problems));
         Check.True(solidOver == 0, solidOver + " rays differ by more than 1e-3 m, max " + solidMax.ToString("E3") +
                                    ": " + string.Join(" | ", problems));
+        Check.True(grazingMax <= 0.10f, "grazing ray distance delta exceeds 0.10 m; this erodes the 0.15 m wall-occlusion safety margin: " + grazingMax.ToString("E3"));
     }
 
     // Best hit computed straight from the dump, naming the collider that owns it,

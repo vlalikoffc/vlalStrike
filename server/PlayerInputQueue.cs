@@ -11,7 +11,9 @@ public enum InputAccept : byte
     /// <summary>Ring buffer full: the server is not keeping up.</summary>
     Full = 3,
     /// <summary>Non-finite move or angle.</summary>
-    Invalid = 4
+    Invalid = 4,
+    /// <summary>Sequence advanced too far to be a plausible live input stream.</summary>
+    SequenceJump = 5
 }
 
 /// <summary>One accepted client frame, already clamped for simulation.</summary>
@@ -49,14 +51,19 @@ public readonly struct InputFrame
 ///    player run faster than 4 ticks of client time per frame);
 ///  * the buffer keeps the newest frames when full and never overwrites an
 ///    old one, so simulation stays in order;
-///  * dt is clamped to 1..4 ticks (1/60 s) and its sum is kept, so the room
-///    can simulate exactly the client time that was accepted.
+///  * dt is clamped to 1..4 ticks (1/60 s) and retained as bounded telemetry.
+///    Authoritative movement advances on server time and the shared fixed step;
+///    client-provided dt never controls simulation time.
 /// Not thread-safe: LiteNetLib is polled and Room ticks on the same thread.
 /// </summary>
 public sealed class PlayerInputQueue
 {
     public const int Capacity = 256;
     public const int MaxPerTick = 8;
+    // At 60 input frames/s this tolerates over a minute of missing frames,
+    // far beyond the server's 2 s input-loss takeover, without accepting a
+    // forged uint.MaxValue sequence that would poison the session forever.
+    public const uint MaxSequenceAdvance = 4096;
     public const byte MinDtTicks = 1;
     public const byte MaxDtTicks = 4;
 
@@ -76,15 +83,17 @@ public sealed class PlayerInputQueue
     public long DroppedOverRate { get; private set; }
     public long DroppedFull { get; private set; }
     public long DroppedInvalid { get; private set; }
+    public long DroppedSequenceJump { get; private set; }
 
-    public long DroppedTotal => DroppedStale + DroppedOverRate + DroppedFull + DroppedInvalid;
+    public long DroppedTotal => DroppedStale + DroppedOverRate + DroppedFull + DroppedInvalid + DroppedSequenceJump;
 
     /// <summary>Called once per server tick, before Drain.</summary>
     public void BeginTick() => _acceptedThisTick = 0;
 
     public InputAccept Enqueue(uint seq, byte dtTicks, float moveX, float moveZ, float yaw, float pitch, byte buttons)
     {
-        if (!float.IsFinite(moveX) || !float.IsFinite(moveZ) || !float.IsFinite(yaw) || !float.IsFinite(pitch))
+        if (!float.IsFinite(moveX) || !float.IsFinite(moveZ) || !float.IsFinite(yaw) || !float.IsFinite(pitch) ||
+            (buttons & ~Protocol.ValidInputButtons) != 0)
         {
             DroppedInvalid++;
             return InputAccept.Invalid;
@@ -96,6 +105,15 @@ public sealed class PlayerInputQueue
         {
             DroppedStale++;
             return InputAccept.Stale;
+        }
+
+        // A single forged sequence jump must not advance LastAccepted and
+        // permanently reject every later legitimate frame. A 4096-frame gap
+        // is already much longer than the server's input-loss takeover window.
+        if (seq - LastAccepted > MaxSequenceAdvance)
+        {
+            DroppedSequenceJump++;
+            return InputAccept.SequenceJump;
         }
 
         if (_acceptedThisTick >= MaxPerTick)
@@ -117,7 +135,7 @@ public sealed class PlayerInputQueue
             seq, dt,
             Math.Clamp(moveX, -1f, 1f),
             Math.Clamp(moveZ, -1f, 1f),
-            yaw % 360f,
+            (yaw % 360f + 360f) % 360f,
             Math.Clamp(pitch, -89f, 89f),
             buttons);
         _count++;
@@ -197,6 +215,7 @@ public sealed class PlayerInputQueue
         DroppedOverRate = 0;
         DroppedFull = 0;
         DroppedInvalid = 0;
+        DroppedSequenceJump = 0;
     }
 }
 

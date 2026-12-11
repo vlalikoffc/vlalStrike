@@ -135,15 +135,25 @@ public static class Collision
         out int hitId, out float hitDistance, out Vector3 hitPoint)
     {
         hitId = -1;
+        hitDistance = float.IsFinite(maxDistance) && maxDistance > 0f ? maxDistance : 0f;
+        hitPoint = IsFinite(origin) ? origin : Vector3.Zero;
+
+        if (!IsFinite(origin) || !TryNormalizeRay(ref direction) ||
+            !float.IsFinite(maxDistance) || maxDistance <= 0f || players == null)
+            return false;
+
         hitDistance = maxDistance;
         hitPoint = origin + direction * maxDistance;
-
         foreach ((int id, Vector3 feet, float radius, float height) in players)
         {
+            if (id <= 0 || !IsFinite(feet) || !float.IsFinite(radius) ||
+                !float.IsFinite(height) || radius <= 0f || height < radius * 2f)
+                continue;
+
             for (int s = 0; s < 6; s++)
             {
                 Vector3 center = feet + new Vector3(0, radius + (height - radius * 2f) * (s / 5f), 0);
-                if (!RaySphere(origin, direction, center, radius, out float t)) continue;
+                if (!RaySphereUnit(origin, direction, center, radius, out float t)) continue;
                 if (t >= hitDistance) continue;
                 hitDistance = t;
                 hitId = id;
@@ -155,19 +165,40 @@ public static class Collision
 
     public static bool RaySphere(Vector3 origin, Vector3 direction, Vector3 center, float radius, out float t)
     {
-        t = 0;
+        t = 0f;
+        if (!IsFinite(origin) || !IsFinite(center) || !float.IsFinite(radius) || radius <= 0f ||
+            !TryNormalizeRay(ref direction))
+            return false;
+        return RaySphereUnit(origin, direction, center, radius, out t);
+    }
+
+    private static bool RaySphereUnit(Vector3 origin, Vector3 direction, Vector3 center, float radius, out float t)
+    {
+        t = 0f;
         Vector3 oc = origin - center;
         float b = Vector3.Dot(oc, direction);
         float c = Vector3.Dot(oc, oc) - radius * radius;
         float disc = b * b - c;
-        if (disc < 0f) return false;
+        if (!float.IsFinite(disc) || disc < 0f) return false;
         float sq = MathF.Sqrt(disc);
         float t0 = -b - sq;
         if (t0 < 0f) t0 = -b + sq;
-        if (t0 < 0f) return false;
+        if (!float.IsFinite(t0) || t0 < 0f) return false;
         t = t0;
         return true;
     }
+
+    private static bool TryNormalizeRay(ref Vector3 direction)
+    {
+        if (!IsFinite(direction)) return false;
+        float lengthSquared = direction.LengthSquared();
+        if (!float.IsFinite(lengthSquared) || lengthSquared < 1e-12f) return false;
+        direction /= MathF.Sqrt(lengthSquared);
+        return IsFinite(direction);
+    }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     public static Vector3 ClosestPointOnTriangle(Vector3 p, in Tri tri)
     {

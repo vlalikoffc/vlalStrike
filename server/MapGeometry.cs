@@ -115,6 +115,10 @@ public sealed class MapGeometry
         g.DefaultContactOffset = br.ReadSingle();
         g.SolverIterations = br.ReadInt32();
         g.FixedDeltaTime = br.ReadSingle();
+        if (!IsFinite(g.Gravity) || !float.IsFinite(g.DefaultContactOffset) ||
+            g.DefaultContactOffset < 0f || g.SolverIterations <= 0 ||
+            !float.IsFinite(g.FixedDeltaTime) || g.FixedDeltaTime <= 0f)
+            throw new InvalidDataException("invalid physics settings in " + path);
         g.QueriesHitTriggers = br.ReadByte() != 0;
         g.QueriesHitBackfaces = br.ReadByte() != 0;
         g.LayerCollides = new bool[32 * 32];
@@ -122,8 +126,13 @@ public sealed class MapGeometry
 
         g.Min = ReadVec3(br);
         g.Max = ReadVec3(br);
+        if (!IsFinite(g.Min) || !IsFinite(g.Max) ||
+            g.Min.X > g.Max.X || g.Min.Y > g.Max.Y || g.Min.Z > g.Max.Z)
+            throw new InvalidDataException("invalid map bounds in " + path);
 
         int colliderCount = checked((int)br.ReadUInt32());
+        if (colliderCount > 250_000)
+            throw new InvalidDataException("too many colliders in " + path);
         List<Shape> shapes = new(colliderCount);
         List<Tri> triangles = new(4096);
         List<int> triShape = new(4096);
@@ -141,34 +150,63 @@ public sealed class MapGeometry
             s.Path = br.ReadString();
             for (int k = 0; k < 16; k++) matrix[k] = br.ReadSingle();
             s.Matrix = FromUnity(matrix);
-            s.Inverse = Matrix4x4.Invert(s.Matrix, out Matrix4x4 inv) ? inv : Matrix4x4.Identity;
+            if (!IsFinite(s.Matrix))
+                throw new InvalidDataException("non-finite transform for collider " + i + " in " + path);
+            if (!Matrix4x4.Invert(s.Matrix, out Matrix4x4 inv) || !IsFinite(inv))
+                throw new InvalidDataException("non-invertible transform for collider " + i + " in " + path);
+            s.Inverse = inv;
             s.MaxScale = MaxScale(s.Matrix);
+            if (!float.IsFinite(s.MaxScale) || s.MaxScale <= 0f)
+                throw new InvalidDataException("invalid transform scale for collider " + i + " in " + path);
+            if (s.Layer < 0 || s.Layer >= 32)
+                throw new InvalidDataException("invalid layer for collider " + i + " in " + path);
 
             switch (s.Type)
             {
                 case ShapeType.Box:
                     s.Center = ReadVec3(br);
                     s.Size = ReadVec3(br);
+                    if (!IsFinite(s.Center) || !IsFinite(s.Size) ||
+                        s.Size.X < 0f || s.Size.Y < 0f || s.Size.Z < 0f)
+                        throw new InvalidDataException("invalid box dimensions for collider " + i + " in " + path);
                     break;
                 case ShapeType.Sphere:
                     s.Center = ReadVec3(br);
                     s.Radius = br.ReadSingle();
+                    if (!IsFinite(s.Center) || !float.IsFinite(s.Radius) || s.Radius <= 0f)
+                        throw new InvalidDataException("invalid sphere dimensions for collider " + i + " in " + path);
                     break;
                 case ShapeType.Capsule:
                     s.Center = ReadVec3(br);
                     s.Radius = br.ReadSingle();
                     s.Height = br.ReadSingle();
                     s.Direction = br.ReadInt32();
+                    if (!IsFinite(s.Center) || !float.IsFinite(s.Radius) || !float.IsFinite(s.Height) ||
+                        s.Radius <= 0f || s.Height <= 0f || s.Direction < 0 || s.Direction > 2)
+                        throw new InvalidDataException("invalid capsule dimensions for collider " + i + " in " + path);
                     break;
                 case ShapeType.Mesh:
                 {
                     int vertexCount = br.ReadInt32();
+                    if (vertexCount < 3 || vertexCount > 2_000_000)
+                        throw new InvalidDataException("invalid mesh vertex count for collider " + i + " in " + path);
                     Vector3[] vertices = new Vector3[vertexCount];
                     for (int v = 0; v < vertexCount; v++)
+                    {
                         vertices[v] = Vector3.Transform(ReadVec3(br), s.Matrix);
+                        if (!IsFinite(vertices[v]))
+                            throw new InvalidDataException("non-finite mesh vertex for collider " + i + " in " + path);
+                    }
                     int indexCount = br.ReadInt32();
+                    if (indexCount < 3 || indexCount > 6_000_000 || indexCount % 3 != 0)
+                        throw new InvalidDataException("invalid mesh index count for collider " + i + " in " + path);
                     int[] indices = new int[indexCount];
-                    for (int v = 0; v < indexCount; v++) indices[v] = br.ReadInt32();
+                    for (int v = 0; v < indexCount; v++)
+                    {
+                        indices[v] = br.ReadInt32();
+                        if ((uint)indices[v] >= (uint)vertexCount)
+                            throw new InvalidDataException("mesh index out of range for collider " + i + " in " + path);
+                    }
                     s.TriStart = triangles.Count;
                     for (int v = 0; v + 2 < indexCount; v += 3)
                     {
@@ -190,9 +228,16 @@ public sealed class MapGeometry
                 s.Material.Bounciness = br.ReadSingle();
                 s.Material.FrictionCombine = br.ReadByte();
                 s.Material.BounceCombine = br.ReadByte();
+                if (!float.IsFinite(s.Material.DynamicFriction) ||
+                    !float.IsFinite(s.Material.StaticFriction) ||
+                    !float.IsFinite(s.Material.Bounciness))
+                    throw new InvalidDataException("non-finite material values for collider " + i + " in " + path);
             }
 
             ComputeBounds(ref s, triangles);
+            if (!IsFinite(s.Min) || !IsFinite(s.Max) ||
+                s.Min.X > s.Max.X || s.Min.Y > s.Max.Y || s.Min.Z > s.Max.Z)
+                throw new InvalidDataException("invalid bounds for collider " + i + " in " + path);
             shapes.Add(s);
         }
 
@@ -309,6 +354,15 @@ public sealed class MapGeometry
         float sz = new Vector3(m.M31, m.M32, m.M33).Length();
         return MathF.Max(sx, MathF.Max(sy, sz));
     }
+
+    private static bool IsFinite(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static bool IsFinite(Matrix4x4 m) =>
+        float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14) &&
+        float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24) &&
+        float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34) &&
+        float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
 
     private static Vector3 ReadVec3(BinaryReader br)
     {
